@@ -53,7 +53,7 @@
         <dependency>
             <groupId>ch.qos.logback</groupId>
             <artifactId>logback-classic</artifactId>
-            <version>1.6.3</version>
+            <version>1.6.10</version>
         </dependency>
         <dependency>
             <groupId>org.jetbrains</groupId>
@@ -63,12 +63,12 @@
         <dependency>
             <groupId>io.sentry</groupId>
             <artifactId>sentry</artifactId>
-            <version>8.62.0</version>
+            <version>8.69.1</version>
         </dependency>
         <dependency>
             <groupId>io.sentry</groupId>
             <artifactId>sentry-logback</artifactId>
-            <version>8.62.0</version>
+            <version>8.69.1</version>
         </dependency>
         <dependency>
             <groupId>org.projectlombok</groupId>
@@ -162,7 +162,7 @@
                     <plugin>
                         <groupId>org.codehaus.mojo</groupId>
                         <artifactId>exec-maven-plugin</artifactId>
-                        <version>3.6.3</version>
+                        <version>3.8.0</version>
                         <configuration>
                             <mainClass>net.hypixel.nerdbot.scout.config.tooling.ConfigGenerator</mainClass>
                             <arguments>
