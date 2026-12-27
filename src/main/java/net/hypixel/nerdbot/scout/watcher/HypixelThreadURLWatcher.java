@@ -109,7 +109,9 @@ public class HypixelThreadURLWatcher extends XmlURLWatcher {
         return fetchContentAsync()
             .thenAccept(result -> {
                 if (result.isFailure()) {
-                    log.error("Failed to seed baseline for {}", getUrl());
+                    if (!isRefusal(result)) {
+                        log.error("Failed to seed baseline for {}", getUrl());
+                    }
                     initialised = false;
                     return;
                 }

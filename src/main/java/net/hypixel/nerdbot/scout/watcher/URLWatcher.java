@@ -16,11 +16,14 @@ import okhttp3.Response;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -36,6 +39,7 @@ public abstract class URLWatcher implements AutoCloseable {
     private final OkHttpClient client;
     private final Map<String, String> headers;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final RefusalBackoff refusalBackoff = new RefusalBackoff(Clock.systemUTC());
     @Getter
     @Setter
     private String lastContent;
@@ -74,29 +78,37 @@ public abstract class URLWatcher implements AutoCloseable {
             throw new IllegalStateException("Watcher for " + url + " is already active");
         }
 
-        scheduledTask = scheduler.scheduleAtFixedRate(() -> fetchContentAsync()
-            .thenAccept(result -> {
-                if (result.isFailure()) {
-                    log.error("Failed to fetch content from {}: {}", url, result);
-                    return;
-                }
-                String newContent = result.orElse(null);
-                if (newContent != null && !newContent.equals(lastContent)) {
-                    String oldCompact = StringUtils.toOneLine(lastContent);
-                    String newCompact = StringUtils.toOneLine(newContent);
-                    log.debug("Watched {} and found changes! Old content: {} | New content: {}", url, oldCompact, newCompact);
-                    handler.handleData(
-                        lastContent,
-                        newContent,
-                        lastContent == null ? Collections.emptyList() : computeChangedValues(lastContent, newContent)
-                    );
-                    lastContent = newContent;
-                }
-            })
-            .exceptionally(throwable -> {
-                log.error("Error fetching content asynchronously from {}", url, throwable);
-                return null;
-            }), 0, unit.toMillis(interval), TimeUnit.MILLISECONDS);
+        scheduledTask = scheduler.scheduleAtFixedRate(() -> {
+            if (refusalBackoff.shouldWait()) {
+                return;
+            }
+
+            fetchContentAsync()
+                .thenAccept(result -> {
+                    if (result.isFailure()) {
+                        if (!isRefusal(result)) {
+                            log.error("Failed to fetch content from {}: {}", url, result);
+                        }
+                        return;
+                    }
+                    String newContent = result.orElse(null);
+                    if (newContent != null && !newContent.equals(lastContent)) {
+                        String oldCompact = StringUtils.toOneLine(lastContent);
+                        String newCompact = StringUtils.toOneLine(newContent);
+                        log.debug("Watched {} and found changes! Old content: {} | New content: {}", url, oldCompact, newCompact);
+                        handler.handleData(
+                            lastContent,
+                            newContent,
+                            lastContent == null ? Collections.emptyList() : computeChangedValues(lastContent, newContent)
+                        );
+                        lastContent = newContent;
+                    }
+                })
+                .exceptionally(throwable -> {
+                    log.error("Error fetching content asynchronously from {}", url, throwable);
+                    return null;
+                });
+        }, 0, unit.toMillis(interval), TimeUnit.MILLISECONDS);
 
         log.info("Started watching {}", url);
         active = true;
@@ -109,7 +121,9 @@ public abstract class URLWatcher implements AutoCloseable {
         fetchContentAsync()
             .thenAccept(result -> {
                 if (result.isFailure()) {
-                    log.error("Failed to fetch content from {}: {}", url, result);
+                    if (!isRefusal(result)) {
+                        log.error("Failed to fetch content from {}: {}", url, result);
+                    }
                     active = false;
                     return;
                 }
@@ -187,10 +201,19 @@ public abstract class URLWatcher implements AutoCloseable {
             if (response.isSuccessful()) {
                 String content = response.body().string();
                 ScoutMetrics.URL_FETCHES.labels(url, "success").inc();
+                if (refusalBackoff.reset()) {
+                    log.info("{} recovered; resuming normal polling", url);
+                }
                 log.debug("Successfully fetched content from {}! (Content: {})", url, StringUtils.toOneLine(content));
                 return content;
             } else {
                 ScoutMetrics.URL_FETCHES.labels(url, "failure").inc();
+                if (isRefusal(response.code())) {
+                    Duration wait = refusalBackoff.recordRefusal(retryAfter(response));
+                    log.warn("{} refused Scout with HTTP {}; waiting {} seconds before the next try",
+                        url, response.code(), wait.toSeconds());
+                    throw new RefusedHttpException("HTTP " + response.code() + " for " + url, response.code(), url);
+                }
                 log.error("Failed to fetch content from {}! (Response: {})", url, response);
                 throw new HttpException("HTTP " + response.code() + " for " + url, response.code(), url);
             }
@@ -211,7 +234,7 @@ public abstract class URLWatcher implements AutoCloseable {
                 .maxAttempts(3)
                 .delay(Duration.ofMillis(500))
                 .backoffMultiplier(2.0)
-                .retryOn(HttpException.class)
+                .abortOn(RefusedHttpException.class)
                 .execute();
             return Result.success(content);
         } catch (Retry.RetryExhaustedException e) {
@@ -229,17 +252,18 @@ public abstract class URLWatcher implements AutoCloseable {
             .maxAttempts(3)
             .delay(Duration.ofMillis(500))
             .backoffMultiplier(2.0)
-            .retryOn(HttpException.class)
+            .abortOn(RefusedHttpException.class)
             .executeAsync()
             .handle((content, throwable) -> {
-                if (throwable instanceof Retry.RetryExhaustedException retryEx) {
-                    Throwable cause = retryEx.getCause();
-                    if (cause instanceof HttpException httpException) {
+                Throwable cause = unwrap(throwable);
+                if (cause instanceof Retry.RetryExhaustedException retryEx) {
+                    Throwable retryCause = retryEx.getCause();
+                    if (retryCause instanceof HttpException httpException) {
                         return Result.failure(httpException);
                     }
                     return Result.<String, HttpException>failure(new HttpException("Failed after retries: " + url, retryEx));
-                } else if (throwable != null) {
-                    return Result.<String, HttpException>failure(new HttpException("Network error fetching " + url, throwable));
+                } else if (cause != null) {
+                    return Result.<String, HttpException>failure(new HttpException("Network error fetching " + url, cause));
                 }
                 return Result.<String, HttpException>success(content);
             });
@@ -256,6 +280,52 @@ public abstract class URLWatcher implements AutoCloseable {
 
     private static String sanitizeForThreadName(String url) {
         return url.replaceAll("[^a-zA-Z0-9_-]", "_");
+    }
+
+    private static boolean isRefusal(int statusCode) {
+        return statusCode == 403 || statusCode == 429;
+    }
+
+    private static boolean isRefusal(HttpException exception) {
+        return exception != null && isRefusal(exception.getStatusCode());
+    }
+
+    protected static boolean isRefusal(Result<String, HttpException> result) {
+        try {
+            result.orElseThrow();
+            return false;
+        } catch (HttpException exception) {
+            return isRefusal(exception);
+        }
+    }
+
+    private static Duration retryAfter(Response response) {
+        String retryAfter = response.header("Retry-After");
+        if (retryAfter == null) {
+            return null;
+        }
+
+        try {
+            long seconds = Long.parseLong(retryAfter);
+            return seconds >= 0 ? Duration.ofSeconds(seconds) : null;
+        } catch (NumberFormatException exception) {
+            return null;
+        }
+    }
+
+    private static Throwable unwrap(Throwable throwable) {
+        if ((throwable instanceof CompletionException || throwable instanceof ExecutionException)
+            && throwable.getCause() != null) {
+            return throwable.getCause();
+        }
+        return throwable;
+    }
+
+    private static final class RefusedHttpException extends HttpException {
+
+        private RefusedHttpException(String message, int statusCode, String url) {
+            super(message, statusCode, url);
+        }
     }
 
     protected abstract List<Tuple<String, Object, Object>> computeChangedValues(String oldContent, String newContent);
