@@ -20,10 +20,12 @@ WORKDIR /app
 
 # Pass the branch name from the build stage to the runtime stage
 ARG BRANCH_NAME=unknown
-ENV BRANCH_NAME=${BRANCH_NAME}
+ARG COMMIT_SHA=unknown
+ENV BRANCH_NAME=${BRANCH_NAME} \
+    COMMIT_SHA=${COMMIT_SHA}
 
 # Copy the built JAR file from the builder stage
 COPY --from=builder /app/target/Scout.jar /app/Scout.jar
 
 # Run the application
-ENTRYPOINT ["sh", "-c", "exec java ${JAVA_OPTS} -DBRANCH_NAME=${BRANCH_NAME} -jar Scout.jar --config /app/config.json"]
+ENTRYPOINT ["sh", "-c", "exec java ${JAVA_OPTS} -DBRANCH_NAME=${BRANCH_NAME} -DCOMMIT_SHA=${COMMIT_SHA} -jar Scout.jar --config /app/config.json"]
