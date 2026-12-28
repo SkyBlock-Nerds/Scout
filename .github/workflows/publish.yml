@@ -4,7 +4,10 @@
 
 # Requirements:
 # - Config file on the vps. (should be named `config.json`)
-# - These secrets must be set up in the repository settings:
+# - A GitHub Environment named PRODUCTION (Settings > Environments) that only allows protected branches.
+#   Both jobs run in it, so nothing can be deployed from an unprotected branch.
+# - These secrets must be set up as secrets of that Environment, not of the repository. Any workflow on
+#   any branch can read repository secrets:
 #   - SSH_PRIVATE_KEY: Private SSH key for accessing the vps
 #   - SSH_USER: The SSH username for the vps
 #   - SSH_HOST: The SSH host (IP or domain) of the vps
@@ -45,6 +48,8 @@ jobs:
   publish:
     name: Publish image
     runs-on: ubuntu-latest
+    # Running in the environment applies its rules before the image is replaced
+    environment: ${{ github.event.inputs.botEnvironmentType || 'PRODUCTION' }}
 
     steps:
       - name: Checkout code
@@ -66,6 +71,7 @@ jobs:
     needs: publish
     name: Deploy image
     runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.botEnvironmentType || 'PRODUCTION' }}
 
     steps:
       - name: Install SSH keys
